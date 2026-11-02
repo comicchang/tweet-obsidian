@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Twitter DM to Obsidian
 // @namespace    https://github.com/comicchang/twitter-dm-to-obsidian
-// @version      3.12.0
+// @version      3.12.1
 // @description  将 Twitter/X DM 消息（转发推文）批量导入 Obsidian，支持删除已载入消息、书签/历史页推文导入与取消收藏
 // @author       comicchang
 // @homepageURL  https://github.com/comicchang/twitter-dm-to-obsidian
@@ -861,6 +861,7 @@
   // 阈值保守一些，避免传输途中被截断后留下半个 %xx 导致 URI malformed。
   const URI_MAX = 7400;
   const URI_SOFT_MAX = 7000;
+  const CLIPBOARD_SOFT_MAX = 50000;
   const BUTTON_STATUS_RESET_MS = 3500;
   const DELETE_CONFIRM_ARM_MS = 4000;
   const RECOVERY_CONFIRM_ARM_MS = 4000;
@@ -1049,6 +1050,8 @@
         messageKeysByUri: Array.isArray(parsed.messageKeysByUri)
           ? parsed.messageKeysByUri.map(keys => Array.isArray(keys) ? keys.filter(v => typeof v === 'string' && v) : [])
           : [],
+        contents: Array.isArray(parsed.contents) ? parsed.contents.map(v => typeof v === 'string' ? v : '') : [],
+        clipboard: Array.isArray(parsed.clipboard) ? parsed.clipboard.map(Boolean) : [],
         at: Number.isFinite(parsed.at) ? parsed.at : 0,
       };
     } catch {
@@ -1056,7 +1059,7 @@
     }
   }
 
-  function saveLastExportRecord(messageKeys, uris, messageKeysByUri = []) {
+  function saveLastExportRecord(messageKeys, uris, messageKeysByUri = [], contents = [], clipboard = []) {
     const conversationKey = getCurrentConversationKey();
     if (!conversationKey) return;
     const uriList = (Array.isArray(uris) ? uris : [uris]).filter(v => typeof v === 'string' && v);
@@ -1066,6 +1069,8 @@
         uris: uriList,
         messageKeys: [...new Set(messageKeys.filter(v => typeof v === 'string' && v))],
         messageKeysByUri: messageKeysByUri.map(keys => Array.isArray(keys) ? keys.filter(v => typeof v === 'string' && v) : []),
+        contents: contents.map(v => typeof v === 'string' ? v : ''),
+        clipboard: clipboard.map(Boolean),
         at: Date.now(),
       }));
     } catch {}
@@ -1102,6 +1107,8 @@
         messageKeys: Array.isArray(parsed.messageKeys)
           ? parsed.messageKeys.map(keys => Array.isArray(keys) ? keys.filter(v => typeof v === 'string' && v) : [])
           : [],
+        contents: Array.isArray(parsed.contents) ? parsed.contents.map(v => typeof v === 'string' ? v : '') : [],
+        clipboard: Array.isArray(parsed.clipboard) ? parsed.clipboard.map(Boolean) : [],
         nextIndex: Math.max(0, Math.min(Number(parsed.nextIndex) || 0, uris.length)),
         at: Number.isFinite(parsed.at) ? parsed.at : 0,
       };
@@ -1116,6 +1123,8 @@
       localStorage.setItem(getExportQueueStorageKey(conversationKey), JSON.stringify({
         uris: queue.uris,
         messageKeys: queue.messageKeys || [],
+        contents: queue.contents || [],
+        clipboard: queue.clipboard || [],
         nextIndex: queue.nextIndex || 0,
         at: queue.at || Date.now(),
       }));
@@ -1151,7 +1160,7 @@
 
   function runExportQueue(conversationKey, queue, btn, deleteBtn) {
     if (!queue?.uris?.length || exportQueueTimer) return;
-    const step = () => {
+    const step = async () => {
       exportQueueTimer = null;
       const persisted = loadExportQueue(conversationKey);
       if (!persisted || persisted.nextIndex >= persisted.uris.length) {
@@ -1159,11 +1168,28 @@
         return;
       }
       queue = persisted;
-      const uri = queue.uris[queue.nextIndex];
+      const index = queue.nextIndex;
+      const uri = queue.uris[index];
       if (!uri) {
         clearExportQueue(conversationKey);
         return;
       }
+
+      if (queue.clipboard?.[index]) {
+        const copied = await copyTextToClipboard(queue.contents?.[index] || '');
+        if (!copied) {
+          if (btn && document.contains(btn)) {
+            setButtonStatus(btn, '⚠️ 剪贴板写入失败', {
+              resetTo: getExportButtonIdleLabel(),
+              onReset: () => {
+                if (deleteBtn && document.contains(deleteBtn)) syncDeleteGuard(deleteBtn);
+              },
+            });
+          }
+          return;
+        }
+      }
+
       queue.nextIndex++;
       saveExportQueue(conversationKey, queue);
       window.location.href = uri;
@@ -1266,14 +1292,50 @@
   }
 
   // 用 encodeURIComponent 构造 URI，避免 URLSearchParams 把空格编为 +
-  // debug=true 时写入 debug.md，否则追加到今日 Daily Note
-  function buildObsidianUri(data) {
+  // debug=true 时写入 debug.md，否则追加到今日 Daily Note。
+  // clipboard=true 是 Advanced URI 的官方长内容通道：data 会被剪贴板内容替换。
+  function buildObsidianUri(data, { clipboard = false } = {}) {
     const target = CONFIG.debug
       ? `filepath=${encodeAdvancedUriValue('debug.md')}`
       : `daily=true${CONFIG.dailyNoteFolder ? `&dailyNotePath=${encodeAdvancedUriValue(CONFIG.dailyNoteFolder)}` : ''}`;
-    let u = `obsidian://advanced-uri?${target}&mode=${CONFIG.writeMode}&data=${encodeAdvancedUriValue(data)}`;
+    let u = `obsidian://advanced-uri?${target}&mode=${CONFIG.writeMode}`;
+    if (clipboard) {
+      u += '&clipboard=true';
+    } else {
+      u += `&data=${encodeAdvancedUriValue(data)}`;
+    }
     if (CONFIG.vault) u += `&vault=${encodeAdvancedUriValue(CONFIG.vault)}`;
     return u;
+  }
+
+  function buildClipboardObsidianUri() {
+    return buildObsidianUri('', { clipboard: true });
+  }
+
+  async function copyTextToClipboard(text) {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch {}
+
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    Object.assign(textarea.style, {
+      position: 'fixed',
+      top: '0',
+      left: '0',
+      width: '1px',
+      height: '1px',
+      opacity: '0',
+    });
+    document.body.appendChild(textarea);
+    textarea.select();
+    const ok = document.execCommand('copy');
+    textarea.remove();
+    return ok;
   }
 
   // 只选择“从前往后”能安全装进单次导出的消息前缀。
@@ -1316,20 +1378,52 @@
     };
   }
 
+  function buildClipboardChunk(messages) {
+    const content = `\n${formatMarkdown(messages)}`;
+    return {
+      uri: buildClipboardObsidianUri(),
+      content,
+      useClipboard: true,
+      count: messages.length,
+      messageKeys: messages.map(m => m.messageKey),
+    };
+  }
+
   function buildExportQueue(messages) {
     const chunks = [];
     const messageKeys = [];
     const skippedOversizedKeys = [];
     let remaining = messages;
 
+    const flushClipboardMessages = clipboardMessages => {
+      if (!clipboardMessages.length) return;
+      const chunk = buildClipboardChunk(clipboardMessages);
+      chunks.push(chunk);
+      messageKeys.push(...chunk.messageKeys);
+    };
+
     while (remaining.length) {
       const { selected, remaining: rest, blockedBySingleOversize } =
         takeExportableMessagePrefix(remaining);
       if (!selected.length) {
         if (blockedBySingleOversize && remaining.length) {
-          skippedOversizedKeys.push(remaining[0].messageKey);
-          remaining = remaining.slice(1);
-          continue;
+          // 单条消息本身超过 data URI 硬上限：走 Advanced URI 官方 clipboard=true 长内容通道，
+          // 仍按完整消息边界打包，不把单条消息切碎，也不阻塞后续消息。
+          let clipboardMessages = [];
+          let clipboardLength = 0;
+          for (const msg of remaining) {
+            const msgContent = `\n${formatMarkdown([msg])}`;
+            if (clipboardMessages.length && clipboardLength + msgContent.length > CLIPBOARD_SOFT_MAX) {
+              flushClipboardMessages(clipboardMessages);
+              clipboardMessages = [];
+              clipboardLength = 0;
+            }
+            clipboardMessages.push(msg);
+            clipboardLength += msgContent.length;
+          }
+          flushClipboardMessages(clipboardMessages);
+          remaining = [];
+          break;
         }
         return {
           chunks,
@@ -1339,15 +1433,18 @@
         };
       }
 
-      const uri = buildObsidianUri('\n' + formatMarkdown(selected));
+      const content = `\n${formatMarkdown(selected)}`;
+      const uri = buildObsidianUri(content);
       if (uri.length > URI_MAX) {
-        skippedOversizedKeys.push(selected[0].messageKey);
+        flushClipboardMessages(selected);
         remaining = rest;
         continue;
       }
 
       chunks.push({
         uri,
+        content: '',
+        useClipboard: false,
         count: selected.length,
         messageKeys: selected.map(m => m.messageKey),
       });
@@ -1456,13 +1553,22 @@
     const dispatchChunks = orderChunksForWriteMode(chunks);
     const dispatchUris = dispatchChunks.map(chunk => chunk.uri);
     const dispatchMessageKeys = dispatchChunks.map(chunk => chunk.messageKeys);
+    const dispatchContents = dispatchChunks.map(chunk => chunk.content || '');
+    const dispatchClipboard = dispatchChunks.map(chunk => !!chunk.useClipboard);
     const totalCount = new Set(messageKeys).size;
     btn.textContent = `⏳ 导出 ${totalCount} 条...`;
-    saveLastExportRecord(messageKeys, dispatchUris, dispatchMessageKeys);
+    saveLastExportRecord(messageKeys, dispatchUris, dispatchMessageKeys, dispatchContents, dispatchClipboard);
     // 先落库再导航：window.location.href 赋值后页面可能立即卸载/被系统提示打断，
     // 必须保证已导出状态在导航发起前写入 localStorage，删除安全门禁才可靠
     markMessagesExported(messageKeys);
-    const queue = { uris: dispatchUris, messageKeys: dispatchMessageKeys, nextIndex: 0, at: Date.now() };
+    const queue = {
+      uris: dispatchUris,
+      messageKeys: dispatchMessageKeys,
+      contents: dispatchContents,
+      clipboard: dispatchClipboard,
+      nextIndex: 0,
+      at: Date.now(),
+    };
     saveExportQueue(conversationKey, queue);
     runExportQueue(conversationKey, queue, btn, deleteBtn);
 
@@ -1859,6 +1965,8 @@
         messageKeys: record.messageKeysByUri.length === record.uris.length
           ? record.messageKeysByUri
           : record.uris.map(() => record.messageKeys),
+        contents: record.contents,
+        clipboard: record.clipboard,
         nextIndex: 0,
         at: Date.now(),
       };

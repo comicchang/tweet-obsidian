@@ -105,6 +105,7 @@ obsidian://advanced-uri?daily=true&mode=append&data={encodeURIComponent(encodeUR
 - `data` / `vault` / `dailyNotePath` 统一做双层 `encodeURIComponent`，兼容宿主链路可能发生的一次预解码
 - URI 长度上限保守控制为 `URI_SOFT_MAX = 7000`、`URI_MAX = 7400`，避免 custom URI 被链路截断后触发 `URI malformed`
 - 导出超限时按可装入的消息前缀拆段，约 3 秒后自动续发剩余段；队列持久化到 localStorage，页面中断后可继续
+- 单条消息本身超过 `URI_MAX` 时使用 Advanced URI 官方 `clipboard=true`：派发前把完整消息 Markdown 写入剪贴板，URI 只携带 `clipboard=true`，不再受 `data` 长度限制；该兜底会临时覆盖系统剪贴板
 - **单次导出约 5 条的根因是这个 URI 长度上限，不是虚拟列表 lazy load 硬上限**；剩余内容自动续发，已抓取结果暂存在抓取缓存中
 - `prepend` 模式按旧段到新段派发，避免每批插到最前面导致多段导出按 3～4 条一组倒序堆叠
 
@@ -156,7 +157,7 @@ DM 卡片只渲染推文预览，正文内的链接（t.co）可能不出现在�
 超过单次 URI 上限的导出内容会被拆成多段队列：
 
 - 每段仍受 `URI_SOFT_MAX` / `URI_MAX` 限制，约 3 秒后自动派发下一段
-- 超限时只按**完整消息边界**打包：例如加入第 3 条后超限，就发送前 2 条完整消息，第 3 条及后续消息进入下一段，单条消息不会被切碎；单条消息若本身超过 `URI_MAX`，跳过并提示，不阻塞后续消息
+- 超限时只按**完整消息边界**打包：例如加入第 3 条后超限，就发送前 2 条完整消息，第 3 条及后续消息进入下一段，单条消息不会被切碎；单条消息若本身超过 `URI_MAX`，自动改走 Advanced URI `clipboard=true` 长内容通道
 - 队列和进度写入 localStorage，页面刷新或中断后可继续
 - `prepend` 模式按旧段到新段派发，避免每批 3～4 条插到最前面导致整体倒序
 - 「重发上次导出」会重发完整多段队列，而不是只重发第一段
