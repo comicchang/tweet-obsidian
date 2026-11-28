@@ -14,7 +14,8 @@
 // @match        https://x.com/i/bookmarks*
 // @match        https://x.com/i/history*
 // @grant        GM_xmlhttpRequest
-// @connect      *
+// @connect      t.co
+// @connect      publish.twitter.com
 // @run-at       document-idle
 // ==/UserScript==
 
@@ -272,12 +273,49 @@
   // GM_xmlhttpRequest 超时（毫秒）：t.co/oEmbed 请求若长期无响应会拖住整个导出流程
   const GM_REQUEST_TIMEOUT_MS = 10000;
 
+  // 严格校验 t.co 短链域名，防止 http://127.0.0.1/t.co/x 类 SSRF 绕过
+  function isTcoUrl(raw) {
+    if (typeof raw !== 'string' || !raw) return false;
+    try {
+      const parsed = new URL(raw);
+      return (parsed.protocol === 'https:' || parsed.protocol === 'http:') && parsed.hostname === 't.co';
+    } catch {
+      return false;
+    }
+  }
+
+  function sanitizeHttpUrl(raw) {
+    if (typeof raw !== 'string' || !raw) return '';
+    try {
+      const parsed = new URL(raw.trim());
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return '';
+      return parsed.href;
+    } catch {
+      return '';
+    }
+  }
+
+  function escapeHtmlAttr(s) {
+    return String(s ?? '').replace(/[&<>"']/g, c => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+    }[c]));
+  }
+
+  function escapeMdLabel(s) {
+    return String(s ?? '').replace(/[\r\n]+/g, ' ').replace(/([\\\[\]])/g, '\\$1');
+  }
+
+  function escapeMdUrl(raw) {
+    const safe = sanitizeHttpUrl(raw);
+    return safe ? safe.replace(/\)/g, '%29').replace(/\(/g, '%28') : '';
+  }
+
   /**
    * 展开单个 t.co 短链，返回最终 URL
    * 使用 GM_xmlhttpRequest 绕过 x.com 的 CSP connect-src 限制
    */
   async function expandTcoUrl(url) {
-    if (!url.includes('t.co/')) return url; // 非短链直接返回
+    if (!isTcoUrl(url)) return url; // 非短链直接返回
     if (urlCache.has(url)) return urlCache.get(url);
 
     // GM_xmlhttpRequest 绕过 x.com 的 CSP connect-src 限制
@@ -285,39 +323,48 @@
     // 解析 <a id="l" href="...">（t.co 标准锚点）提取真实 URL；meta refresh 作备选
     function gmExpand(u) {
       return new Promise(resolve => {
-        GM_xmlhttpRequest({
-          method: 'GET', url: u,
-          headers: { 'User-Agent': navigator.userAgent },
-          timeout: GM_REQUEST_TIMEOUT_MS,
-          ontimeout: () => resolve(u), // 超时：保留原始 t.co 链接，避免流程卡死
-          onload: r => {
-            // 若 HTTP 层发生了真实重定向（部分环境下有效）
-            const httpFinal = r.finalUrl || r.responseURL;
-            if (httpFinal && httpFinal !== u) return resolve(httpFinal);
-            // 解析 t.co 返回的 HTML
-            try {
-              const doc = new DOMParser().parseFromString(r.responseText, 'text/html');
-              const anchor = doc.querySelector('a#l');
-              if (anchor?.href) return resolve(anchor.href);
-              const meta = doc.querySelector('meta[http-equiv="refresh"]');
-              const content = meta?.getAttribute('content') || '';
-              const m = content.match(/url=['"]?([^'">\s]+)/i);
-              if (m) return resolve(m[1]);
-            } catch {}
-            resolve(u);
-          },
-          onerror: () => resolve(u),
-        });
+        try {
+          GM_xmlhttpRequest({
+            method: 'GET', url: u,
+            headers: { 'User-Agent': navigator.userAgent },
+            timeout: GM_REQUEST_TIMEOUT_MS,
+            ontimeout: () => resolve(u), // 超时：保留原始 t.co 链接，避免流程卡死
+            onload: r => {
+              // 若 HTTP 层发生了真实重定向（部分环境下有效）
+              const httpFinal = r.finalUrl || r.responseURL;
+              if (httpFinal && httpFinal !== u) return resolve(httpFinal);
+              // 解析 t.co 返回的 HTML
+              try {
+                const doc = new DOMParser().parseFromString(r.responseText, 'text/html');
+                const anchor = doc.querySelector('a#l');
+                if (anchor?.href) return resolve(anchor.href);
+                const meta = doc.querySelector('meta[http-equiv="refresh"]');
+                const content = meta?.getAttribute('content') || '';
+                const m = content.match(/url=['"]?([^'">\s]+)/i);
+                if (m) return resolve(m[1]);
+              } catch (err) {
+                console.warn('[twitter-dm-to-obsidian] parse t.co HTML failed:', err);
+              }
+              resolve(u);
+            },
+            onerror: () => resolve(u),
+          });
+        } catch (err) {
+          console.warn('[twitter-dm-to-obsidian] GM_xmlhttpRequest failed:', err);
+          resolve(u);
+        }
       });
     }
 
     try {
       const expanded = await gmExpand(url);
-      urlCache.set(url, expanded);
+      if (expanded && expanded !== url) {
+        if (urlCache.size > 2000) urlCache.clear();
+        urlCache.set(url, expanded);
+      }
       return expanded;
     } catch {
-      // 网络错误：保留原始 t.co 链接
-      urlCache.set(url, url);
+      // 网络错误：保留原始 t.co 链接，不污染缓存
       return url;
     }
   }
@@ -340,7 +387,7 @@
       messages.flatMap(m => [
         ...(m.extraLinks || []),
         ...(m.referencedTweet?.extraLinks || []),
-      ].map(l => l.href).filter(h => h.includes('t.co/')))
+      ].map(l => l.href).filter(h => isTcoUrl(h)))
     )];
 
     // 分批并发（每批 5 个）
@@ -412,13 +459,12 @@
           if (r.status < 200 || r.status >= 300) return resolve(null);
           try {
             const payload = JSON.parse(r.responseText);
-            const tmp = document.createElement('div');
-            tmp.innerHTML = payload.html || '';
-            const p = tmp.querySelector('blockquote p');
+            const doc = new DOMParser().parseFromString(payload.html || '', 'text/html');
+            const p = doc.querySelector('blockquote p');
             if (!p) return resolve(null);
             const tcoLinks = [...p.querySelectorAll('a[href]')]
               .map(a => a.href)
-              .filter(h => h.includes('t.co/'));
+              .filter(h => isTcoUrl(h));
             resolve({
               p,
               tcoLinks,
@@ -782,13 +828,15 @@
     } = message;
     const lines = [];
 
+    const safeUrl = escapeMdUrl(url) || url;
+    const safeAuthorUrl = escapeMdUrl(authorUrl);
     if (label) {
       // 引用/回复块沿用历史存档格式：作者名直接链接到目标推文
-      lines.push(`${indent}- ${label}[${author || 'Tweet'}](${url}):`);
+      lines.push(`${indent}- ${label}[${escapeMdLabel(author || 'Tweet')}](${safeUrl}):`);
     } else {
       // 第一行：作者名链接到 profile，时间戳链接到推文
-      const timeLink = `[${time || 'Tweet'}](${url})`;
-      const authorDisplay = author && authorUrl ? `[${author}](${authorUrl})` : author;
+      const timeLink = `[${escapeMdLabel(time || 'Tweet')}](${safeUrl})`;
+      const authorDisplay = author && safeAuthorUrl ? `[${escapeMdLabel(author)}](${safeAuthorUrl})` : escapeMdLabel(author);
       lines.push(`${indent}- ${author ? `${authorDisplay} ` : ''}${timeLink}`);
     }
 
@@ -823,13 +871,17 @@
 
     // 媒体
     for (const { type, src } of media) {
-      if (type === 'video') lines.push(`${indent}\t- <video src="${src}" controls style="max-width:480px"></video>`);
-      else lines.push(`${indent}\t- ![](${src})`);
+      const safeSrc = sanitizeHttpUrl(src);
+      if (!safeSrc) continue;
+      if (type === 'video') lines.push(`${indent}\t- <video src="${escapeHtmlAttr(safeSrc)}" controls style="max-width:480px"></video>`);
+      else lines.push(`${indent}\t- ![](${escapeMdUrl(safeSrc)})`);
     }
 
     // 额外链接
     for (const { href, label: linkLabel } of extraLinks) {
-      lines.push(`${indent}\t- 🔗 ${linkLabel ? `[${linkLabel}](${href})` : href}`);
+      const safeHref = escapeMdUrl(href);
+      if (!safeHref) continue;
+      lines.push(`${indent}\t- 🔗 ${linkLabel ? `[${escapeMdLabel(linkLabel)}](${safeHref})` : safeHref}`);
     }
 
     return lines;
@@ -1162,52 +1214,65 @@
     if (!queue?.uris?.length || exportQueueTimer) return;
     const step = async () => {
       exportQueueTimer = null;
-      const persisted = loadExportQueue(conversationKey);
-      if (!persisted || persisted.nextIndex >= persisted.uris.length) {
-        clearExportQueue(conversationKey);
-        return;
-      }
-      queue = persisted;
-      const index = queue.nextIndex;
-      const uri = queue.uris[index];
-      if (!uri) {
-        clearExportQueue(conversationKey);
-        return;
-      }
-
-      if (queue.clipboard?.[index]) {
-        const copied = await copyTextToClipboard(queue.contents?.[index] || '');
-        if (!copied) {
-          if (btn && document.contains(btn)) {
-            setButtonStatus(btn, '⚠️ 剪贴板写入失败', {
-              resetTo: getExportButtonIdleLabel(),
-              onReset: () => {
-                if (deleteBtn && document.contains(deleteBtn)) syncDeleteGuard(deleteBtn);
-              },
-            });
-          }
+      try {
+        const persisted = loadExportQueue(conversationKey);
+        if (!persisted || persisted.nextIndex >= persisted.uris.length) {
+          clearExportQueue(conversationKey);
           return;
         }
-      }
+        queue = persisted;
+        const index = queue.nextIndex;
+        const uri = queue.uris[index];
+        if (!uri) {
+          clearExportQueue(conversationKey);
+          return;
+        }
 
-      queue.nextIndex++;
-      saveExportQueue(conversationKey, queue);
-      window.location.href = uri;
-      if (queue.nextIndex < queue.uris.length) {
-        exportQueueTimer = setTimeout(step, EXPORT_CONTINUE_DELAY_MS);
-      } else {
-        clearExportQueue(conversationKey);
-      }
-      if (btn && document.contains(btn)) {
-        setButtonStatus(btn, `↩️ 续发 ${queue.nextIndex}/${queue.uris.length}`, {
-          resetTo: getExportButtonIdleLabel(),
-          onReset: () => {
-            if (deleteBtn && document.contains(deleteBtn)) syncDeleteGuard(deleteBtn);
-          },
-        });
+        if (queue.clipboard?.[index]) {
+          const copied = await copyTextToClipboard(queue.contents?.[index] || '');
+          if (!copied) {
+            if (btn && document.contains(btn)) {
+              setButtonStatus(btn, '⚠️ 剪贴板写入失败', {
+                resetTo: getExportButtonIdleLabel(),
+                onReset: () => {
+                  if (deleteBtn && document.contains(deleteBtn)) syncDeleteGuard(deleteBtn);
+                },
+              });
+            }
+            return;
+          }
+        }
+
+        queue.nextIndex++;
+        saveExportQueue(conversationKey, queue);
+        window.location.href = uri;
+        if (queue.nextIndex < queue.uris.length) {
+          exportQueueTimer = setTimeout(() => { void step(); }, EXPORT_CONTINUE_DELAY_MS);
+        } else {
+          clearExportQueue(conversationKey);
+        }
+        if (btn && document.contains(btn)) {
+          setButtonStatus(btn, `↩️ 续发 ${queue.nextIndex}/${queue.uris.length}`, {
+            resetTo: getExportButtonIdleLabel(),
+            onReset: () => {
+              if (deleteBtn && document.contains(deleteBtn)) syncDeleteGuard(deleteBtn);
+            },
+          });
+        }
+      } catch (err) {
+        console.error('[twitter-dm-to-obsidian] export queue step failed:', err);
+        if (btn && document.contains(btn)) {
+          btn.disabled = false;
+          setButtonStatus(btn, '⚠️ 续发异常', {
+            resetTo: getExportButtonIdleLabel(),
+            onReset: () => {
+              if (deleteBtn && document.contains(deleteBtn)) syncDeleteGuard(deleteBtn);
+            },
+          });
+        }
       }
     };
-    step();
+    void step();
   }
 
   function resumePendingExportQueue(btn, deleteBtn) {
@@ -1700,43 +1765,48 @@
 
     console.log('[delete] 开始删除，共', total, '条');
 
-    for (const key of pending) {
-      // 重新抓取，找到与 key 匹配的当前 DOM 节点
-      const current = scrapeLoadedMessages().find(m => m.messageKey === key);
-      if (!current || !document.contains(current.liEl)) {
-        console.warn('[delete] 不在 DOM，跳过:', key?.slice(0, 60));
-        continue;
+    try {
+      for (const key of pending) {
+        // 重新抓取，找到与 key 匹配的当前 DOM 节点
+        const current = scrapeLoadedMessages().find(m => m.messageKey === key);
+        if (!current || !document.contains(current.liEl)) {
+          console.warn('[delete] 不在 DOM，跳过:', key?.slice(0, 60));
+          continue;
+        }
+
+        const preview = (current.url || current.text || key || '').slice(0, 60);
+        const label = `[${success + fail + 1}/${total}] ${preview}`;
+        deleteBtn.textContent = `⏳ ${success + fail + 1}/${total}`;
+
+        const ok = await deleteSingleMessage(current.liEl, current.msgEl, label);
+        console.log('[delete]', label, ok ? '✅ 成功' : '❌ 失败');
+        if (ok) {
+          success++;
+          unmarkMessageExported(key);
+          removeCachedMessages([key]);
+          clearLastExportRecord([key]);
+        } else {
+          fail++;
+        }
+
+        await sleep(500); // 等待 DOM 更新
       }
-
-      const preview = (current.url || current.text || key || '').slice(0, 60);
-      const label = `[${success + fail + 1}/${total}] ${preview}`;
-      deleteBtn.textContent = `⏳ ${success + fail + 1}/${total}`;
-
-      const ok = await deleteSingleMessage(current.liEl, current.msgEl, label);
-      console.log('[delete]', label, ok ? '✅ 成功' : '❌ 失败');
-      if (ok) {
-        success++;
-        unmarkMessageExported(key);
-        removeCachedMessages([key]);
-        clearLastExportRecord([key]);
-      } else {
-        fail++;
-      }
-
-      await sleep(500); // 等待 DOM 更新
+    } catch (err) {
+      console.error('[twitter-dm-to-obsidian] deleteAllMessages error:', err);
+      fail++;
+    } finally {
+      deleteBtn.disabled = false;
+      setButtonStatus(
+        deleteBtn,
+        fail === 0 ? `✅ 删除 ${success} 条` : `⚠️ 删成${success} 失败${fail}`,
+        {
+          resetTo: getDeleteButtonIdleLabel(deleteBtn),
+          resetMs: 4000,
+          onReset: () => syncDeleteGuard(deleteBtn),
+        }
+      );
+      updateExportedVisuals();
     }
-
-    deleteBtn.disabled = false;
-    setButtonStatus(
-      deleteBtn,
-      fail === 0 ? `✅ 删除 ${success} 条` : `⚠️ 删成${success} 失败${fail}`,
-      {
-        resetTo: getDeleteButtonIdleLabel(deleteBtn),
-        resetMs: 4000,
-        onReset: () => syncDeleteGuard(deleteBtn),
-      }
-    );
-    updateExportedVisuals();
   }
 
   // ─── 按钮注入 ────────────────────────────────────────────────────────────────
@@ -2086,33 +2156,38 @@
     let success = 0, fail = 0;
     const total = initial.length;
 
-    for (const { articleEl, messageKey } of initial) {
-      if (!document.contains(articleEl)) continue;
-      deleteBtn.textContent = `⏳ ${success + fail + 1}/${total}`;
-      const removeBtn = articleEl.querySelector(SEL.bookmarkRemoveBtn);
-      if (removeBtn) {
-        removeBtn.click();
-        await sleep(300);
-        success++;
-        unmarkMessageExported(messageKey);
-        removeCachedMessages([messageKey]);
-        clearLastExportRecord([messageKey]);
-      } else {
-        fail++;
+    try {
+      for (const { articleEl, messageKey } of initial) {
+        if (!document.contains(articleEl)) continue;
+        deleteBtn.textContent = `⏳ ${success + fail + 1}/${total}`;
+        const removeBtn = articleEl.querySelector(SEL.bookmarkRemoveBtn);
+        if (removeBtn) {
+          removeBtn.click();
+          await sleep(300);
+          success++;
+          unmarkMessageExported(messageKey);
+          removeCachedMessages([messageKey]);
+          clearLastExportRecord([messageKey]);
+        } else {
+          fail++;
+        }
       }
+    } catch (err) {
+      console.error('[twitter-dm-to-obsidian] unbookmarkAll error:', err);
+      fail++;
+    } finally {
+      deleteBtn.disabled = false;
+      setButtonStatus(
+        deleteBtn,
+        fail === 0 ? `✅ 取消 ${success} 条` : `⚠️ 成功${success} 失败${fail}`,
+        {
+          resetTo: getDeleteButtonIdleLabel(deleteBtn),
+          resetMs: 4000,
+          onReset: () => syncDeleteGuard(deleteBtn),
+        }
+      );
+      updateExportedVisuals();
     }
-
-    deleteBtn.disabled = false;
-    setButtonStatus(
-      deleteBtn,
-      fail === 0 ? `✅ 取消 ${success} 条` : `⚠️ 成功${success} 失败${fail}`,
-      {
-        resetTo: getDeleteButtonIdleLabel(deleteBtn),
-        resetMs: 4000,
-        onReset: () => syncDeleteGuard(deleteBtn),
-      }
-    );
-    updateExportedVisuals();
   }
 
   // ─── 已导出推文的视觉标记 ──────────────────────────────────────────────────
