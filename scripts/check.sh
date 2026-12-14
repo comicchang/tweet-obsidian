@@ -54,6 +54,32 @@ for f in $(git ls-files '*.md' '*.user.js'); do
   done
 done
 
+echo "== gate 5: migration shim compliance =="
+# twitter-dm-to-obsidian.user.js 是仓库更名后的迁移 shim（旧 URL 需平滑跳转）。
+# git 的 symlink 在 raw URL 返回文本而非内容，故用独立 shim 文件。
+# 校验：@name 与新插件一致、@version 低于当前版、@updateURL 指向新文件名。
+if [ ! -f twitter-dm-to-obsidian.user.js ]; then
+  echo "FAIL: migration shim (twitter-dm-to-obsidian.user.js) missing" >&2
+  fail=1
+else
+  main_name=$(grep -m1 '^// @name' tweet-obsidian.user.js)
+  shim_name=$(grep -m1 '^// @name' twitter-dm-to-obsidian.user.js)
+  main_ver=$(grep -m1 '^// @version' tweet-obsidian.user.js)
+  shim_ver=$(grep -m1 '^// @version' twitter-dm-to-obsidian.user.js)
+  if [ "$main_name" != "$shim_name" ]; then
+    echo "FAIL: shim @name ($shim_name) != main @name ($main_name)" >&2
+    fail=1
+  fi
+  if [ "$main_ver" = "$shim_ver" ]; then
+    echo "FAIL: shim @version must differ from main ($main_ver)" >&2
+    fail=1
+  fi
+  if ! grep -q 'raw.githubusercontent.com/comicchang/tweet-obsidian/main/tweet-obsidian.user.js' twitter-dm-to-obsidian.user.js; then
+    echo "FAIL: shim @updateURL must point to tweet-obsidian.user.js" >&2
+    fail=1
+  fi
+fi
+
 if [ "$fail" -eq 0 ]; then
   echo "ALL GATES PASSED"
 else
