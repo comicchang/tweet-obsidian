@@ -39,7 +39,18 @@ fix-truncated-tweets.md           ← 修复 Obsidian/Logseq 日记中截断/错
                                    （清除当前会话已导出状态），均需二次确认
 ```
 
-## 实际 Twitter DOM 结构（2026-03 验证）
+## 实际 Twitter DOM 结构（2026-12 验证）
+
+**重要架构变化（2026-12）**：DM 聊天 UI 改为独立微前端，消息列表/按钮渲染在
+**shadowRoot** 内（主文档只有导航壳）。脚本所有 DM 抓取/注入/删除都必须经
+`getDmRoot()`（返回 shadowRoot 或 document）穿透：
+
+- `rootQuery()` / `rootQueryAll()`：DM 页查 shadowRoot，书签页查 document
+- `isNodeAttached()`：判断按钮/消息是否仍挂载（document.contains 对 shadow 内节点失效）
+- 按钮注入到 shadow 内后，`document.getElementById` 失效，须用 `rootQuery('#id')`
+- 视觉标记 CSS 也要注入 shadowRoot（document.head 的样式不穿透 shadow）
+- MutationObserver 需额外 observe shadowRoot（主文档 observer 看不到 shadow 内变化）
+- 删除流程 hover：新版 hover 监听在气泡 `[data-hover-rail]` 上，须派发到 rail
 
 ```
 [data-testid="dm-conversation-panel"]
@@ -66,13 +77,16 @@ fix-truncated-tweets.md           ← 修复 Obsidian/Logseq 日记中截断/错
 
 书签/历史页 DOM（与 DM 结构不同，直接抓取 article，无 hover）：
 
+**2026-12 重写后的新版结构**（fiber 数据移至 Relay 层，DOM 无完整正文/译文；`parseBookmarkArticleDom()` 适配）：
+
 ```
-article[data-testid="tweet"]            ← 每条书签的根元素
-  [data-testid="User-Name"]             ← 作者显示名
-  time → 最近的 a[href]                 ← 时间戳及其推文 URL
-  [data-testid="tweetText"]             ← 正文
-  [data-testid="tweetPhoto"] img        ← 推文图片
-  [data-testid="removeBookmark"]        ← "移除书签"按钮
+article[role="none"]                   ← 每条书签的根元素（旧版 article[data-testid="tweet"]）
+  div[dir="auto"]（font-semibold）     ← 作者显示名（旧版 [data-testid="User-Name"]）
+  a[href*="/status/"]（非 analytics）  ← 时间戳文本 + 推文 URL（旧版 <time>）
+  div[dir="auto"]（font-normal+whitespace） ← 正文（截断；完整正文经 oEmbed 补全）
+  img[src*=pbs.twimg.com/media/]       ← 推文图片（跳过头像/card 预览图）
+  video[poster]                        ← 视频（src 为 blob，仅能导出 poster 封面图）
+  button[aria-label="删除书签"]        ← "移除书签"按钮（旧版 [data-testid="removeBookmark"]）
 ```
 
 ## 关键选择器（SEL 对象）
@@ -88,8 +102,8 @@ tweetText:    'span[dir="auto"] > span'
 tweetAuthor:  '[class*="font-bold"]'
 tweetTime:    '[class*="text-gray-800"]'         // card内第一个匹配=时间戳
 actionsArea:  '[style*="grid-area: actions"]'    // 旧版回退（新版已弃用）
-bookmarkArticle:   'article[data-testid="tweet"]'       // 书签/历史页：每条书签的根元素
-bookmarkRemoveBtn: '[data-testid="removeBookmark"]'    // 书签条目内的"移除书签"按钮（点击即取消收藏）
+bookmarkArticle:   'article[role="none"]'        // 书签/历史页：每条书签的根元素（2026-12 新版 DOM 无 data-testid）
+bookmarkRemoveBtn: 'button[aria-label="删除书签"]' // 书签条目内的"移除书签"按钮（点击即取消收藏；新版无 data-testid）
 // 新版操作按钮 testid 格式（hover后出现，直接在 msgEl 内）：
 // message-reaction-button-{UUID}、message-overflow-button-{UUID}
 ```

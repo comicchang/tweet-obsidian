@@ -142,6 +142,7 @@ Logseq / Obsidian outliner 格式，无额外 header/footer：
 - **书签页重定向**：`/i/bookmarks` 已被 X 官方重定向至 `/i/history`，旧 URL 下已导出的历史状态（localStorage 中 `twitter-dm-to-obsidian:exported:/i/bookmarks` 键）不会迁移到新 URL，可能被重复导出
 - **引用/回复展开仅限书签/历史页**：该功能走 fiber 提取路径，只有 `parseBookmarkArticle()` 会填充 `referencedTweet`；DM 页的 `parseMessage()` 走纯 DOM 抓取，不展开引用/回复推文
 - **引用推文媒体缺失**：经 fiber 提取的引用推文包含图片/视频；回复目标与 DOM 回退路径经 oEmbed 补全，oEmbed 不返回媒体，因此这些引用/回复块只有正文和链接
+- **2026-12 书签页 DOM 重写后的导出退化**：新版页面推文数据走 Relay 层，脚本只能抓到 DOM 截断正文（长推文经 oEmbed 补全完整正文）；**自动翻译（译文）不再可获取**；**视频以封面图 + 原推文链接导出**（`<video>` blob 流无法还原原始 mp4 URL）。导出/取消收藏主流程不受影响
 
 ---
 
@@ -149,6 +150,7 @@ Logseq / Obsidian outliner 格式，无额外 header/footer：
 
 | 版本 | 变更 |
 |------|------|
+| 3.14.0 | **适配 2026-12 Twitter 页面结构重写**：书签/历史页 DOM 重写（推文卡改 `article[role="none"]`、标题 h2→h1、按钮无 data-testid 改按 `aria-label="删除书签"`、`<time>`/`User-Name`/`tweetText` 选择器失效）；DM 聊天 UI 改为 shadowRoot 微前端，新增 `getDmRoot()` 穿透层（DM 页查 shadowRoot、书签页查 document），按钮/样式/MutationObserver 全部挂到 shadow 内，删除流程 hover 改派发到 `[data-hover-rail]`。两者共有的退化：React fiber 数据移入 Relay 层（译文不可获取、长推文正文经 oEmbed 补全、视频 `<video src>` 变 blob 流）→ **视频导出改为封面图 + 原推文链接**；oEmbed/取消收藏/删除主流程不受影响。 |
 | 3.12.1 | **超长消息修复**：单条完整消息超过 Advanced URI `data` 硬上限时不再被标记为超长跳过，自动改走官方 `clipboard=true` 长内容通道，仍按完整消息边界导出并保持多段顺序。 |
 | 3.12.0 | **自动续发**：导出内容超过单次 URI 上限时按完整消息边界拆成多段队列，约 3 秒后自动发完剩余完整消息；队列持久化，页面中断后可继续。单条消息若本身超过 `URI_MAX`，跳过并提示，不阻塞后续消息。**写入顺序修正**：`prepend` 模式按旧段到新段派发，避免每批 3～4 条插到最前面导致整体倒序堆叠。**恢复重发**：恢复菜单的「重发上次导出」改为重发完整多段队列，并避免覆盖在途队列。 |
 | 3.11.0 | **抓取缓存**：已抓取并完成 oEmbed/t.co 展开/引用展开的推文信息按 conversationKey 暂存 localStorage；下次导出合并 DOM 当前消息与缓存中未导出消息（按 messageKey 去重，DOM 新鲜数据优先），已处理推文不再重复网络抓取；成功删除/取消收藏的消息从缓存移除。**原文+译文保真**：Twitter 自动翻译存在时原文与译文同时保留（译文带语言提示），译文不再覆盖原文；超长精简退化时原文与译文同进退。**恢复菜单**：按钮区最右侧新增低频小图标入口（悬浮 Tooltip，防误触），提供「重发上次导出」（重新派发上次实际生成的 Advanced URI，不重新抓取）与「全部标记未抓取」（清除当前会话已导出状态）两个动作，均需二次确认；解决 Obsidian 冷启动丢失第一条 URI 后内容被误删的问题。**上限根因澄清**：单次导出约 5 条的限制源于 URI 长度上限（`URI_SOFT_MAX=7000` / `URI_MAX=7400`），而非虚拟列表 lazy load；剩余消息可从缓存继续导出。 |

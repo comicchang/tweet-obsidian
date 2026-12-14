@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Twitter DM to Obsidian
 // @namespace    https://github.com/comicchang/twitter-dm-to-obsidian
-// @version      3.12.1
+// @version      3.14.0
 // @description  将 Twitter/X DM 消息（转发推文）批量导入 Obsidian，支持删除已载入消息、书签/历史页推文导入与取消收藏
 // @author       comicchang
 // @homepageURL  https://github.com/comicchang/twitter-dm-to-obsidian
@@ -48,15 +48,75 @@
     tweetTime:    '[class*="text-gray-800"]',
     // hover 后出现的操作按钮区（初始为空的 div）
     actionsArea:  '[style*="grid-area: actions"]',
-    // 书签/历史页的推文卡片
-    bookmarkArticle:   'article[data-testid="tweet"]',
-    // 书签页卡片上的取消收藏按钮
-    bookmarkRemoveBtn: '[data-testid="removeBookmark"]',
+    // 书签/历史页的推文卡片（新版 DOM：article 无 data-testid，role="none"）
+    bookmarkArticle:   'article[role="none"]',
+    // 书签页卡片上的取消收藏按钮（新版 DOM 按钮无 data-testid，用 aria-label 定位）
+    bookmarkRemoveBtn: 'button[aria-label="删除书签"]',
   };
+
+  // 已导出视觉标记的 CSS（注入主文档或 DM shadowRoot）
+  const EXPORTED_CSS = `
+    .obsidian-exported {
+      opacity: 0.6;
+      border-left: 3px solid #1d9bf0;
+      box-shadow: inset 0 0 0 1px rgba(29, 155, 240, 0.15);
+      padding-left: 8px;
+      background: rgba(29, 155, 240, 0.03);
+      transition: all 0.4s ease;
+    }
+    .obsidian-export-flash {
+      animation: obsidian-flash 1.5s ease-out forwards !important;
+    }
+    @keyframes obsidian-flash {
+      0%   { background: rgba(29, 155, 240, 0.2); box-shadow: inset 0 0 0 2px rgba(29, 155, 240, 0.4); opacity: 1; }
+      100% { background: rgba(29, 155, 240, 0.03); box-shadow: inset 0 0 0 1px rgba(29, 155, 240, 0.15); opacity: 0.6; }
+    }
+    .obsidian-delete-fade {
+      animation: obsidian-delete 0.4s ease-in forwards;
+      pointer-events: none;
+    }
+    @keyframes obsidian-delete {
+      0%   { opacity: 1; max-height: 500px; }
+      100% { opacity: 0; max-height: 0; overflow: hidden; padding: 0; margin: 0; }
+    }
+  `;
 
   // ─── 工具函数 ────────────────────────────────────────────────────────────────
 
   const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+  // DM 聊天 UI 是独立微前端，渲染在 shadowRoot 内；书签/历史页无 shadow。
+  // getDmRoot() 返回真正装有 dm-container 的 shadowRoot，否则返回 document。
+  let dmShadowRootCache = null;
+  function getDmRoot() {
+    if (dmShadowRootCache && dmShadowRootCache.host && isNodeAttached(dmShadowRootCache.host)) {
+      return dmShadowRootCache.root;
+    }
+    dmShadowRootCache = null;
+    for (const el of document.querySelectorAll('*')) {
+      const sr = el.shadowRoot;
+      if (sr && sr.querySelector('[data-testid="dm-container"]')) {
+        dmShadowRootCache = { host: el, root: sr };
+        return sr;
+      }
+    }
+    return document;
+  }
+
+  // shadowRoot 与 document 同有 querySelector/querySelectorAll：统一入口
+  function rootQuery(sel) {
+    return getDmRoot().querySelector(sel);
+  }
+  function rootQueryAll(sel) {
+    return getDmRoot().querySelectorAll(sel);
+  }
+
+  // 节点是否仍在页面上（按钮/消息可能存在于 shadowRoot 内，document.contains 会误判）
+  function isNodeAttached(node) {
+    if (!node) return false;
+    const root = getDmRoot();
+    return root === document ? document.contains(node) : root.contains(node);
+  }
 
   // 派发 hover 相关事件触发 React 渲染操作按钮（mouseover 需要冒泡以命中事件委托）
   function dispatchHoverEvents(el) {
@@ -636,13 +696,23 @@
       }
       const text = textParts.join('\n');
 
-      // 媒体：视频（video.twimg.com URL 长期有效）和推文内容图片（跳过头像）
+      // 媒体：视频（video.twimg.com URL 长期有效）和推文内容图片（pbs.twimg.com/media，跳过头像/emoji）
       const media = [];
       for (const v of card.querySelectorAll('video[src]')) {
-        media.push({ type: 'video', src: v.src });
+        if (/^https?:/.test(v.src)) media.push({ type: 'video', src: v.src });
       }
-      for (const img of card.querySelectorAll('img:not([alt="user avatar"])')) {
-        if (img.src) media.push({ type: 'image', src: img.src });
+      for (const img of card.querySelectorAll('img[src]')) {
+        const src = img.src;
+        if (!src.includes('pbs.twimg.com/media/')) continue;
+        if (media.some(m => m.src === src)) continue;
+        media.push({ type: 'image', src });
+      }
+      // 新版视频 <video src> 为 blob（HLS 流不可导出），导出封面图 + 原推文链接兜底
+      for (const v of card.querySelectorAll('video[poster]')) {
+        const poster = v.getAttribute('poster');
+        if (poster && poster.includes('pbs.twimg.com') && !media.some(m => m.src === poster)) {
+          media.push({ type: 'image', src: poster, fallbackUrl: card.href });
+        }
       }
 
       // 作者 profile URL（第一个匹配 x.com/user 或 twitter.com/user 的链接）
@@ -687,8 +757,8 @@
    * 返回 [{liEl, msgEl, url, text}]
    */
   function scrapeLoadedMessages() {
-    // 适配新旧 DOM：旧版 ul>li 结构，新版嵌套 div 结构
-    const msgList = document.querySelector(SEL.messageList);
+    // 适配新旧 DOM：旧版 ul>li 结构，新版嵌套 div 结构；DM UI 在 shadowRoot 内
+    const msgList = rootQuery(SEL.messageList);
     if (!msgList) return [];
 
     const result = [];
@@ -870,11 +940,16 @@
     }
 
     // 媒体
-    for (const { type, src } of media) {
+    for (const item of media) {
+      const { type, src } = item;
       const safeSrc = sanitizeHttpUrl(src);
       if (!safeSrc) continue;
       if (type === 'video') lines.push(`${indent}\t- <video src="${escapeHtmlAttr(safeSrc)}" controls style="max-width:480px"></video>`);
-      else lines.push(`${indent}\t- ![](${escapeMdUrl(safeSrc)})`);
+      else {
+        lines.push(`${indent}\t- ![](${escapeMdUrl(safeSrc)})`);
+        // 视频封面图兜底：附原推文链接（新版 DOM 拿不到视频流地址）
+        if (item.fallbackUrl) lines.push(`${indent}\t- 🔗 [原推文视频](${escapeMdUrl(item.fallbackUrl)})`);
+      }
     }
 
     // 额外链接
@@ -1231,11 +1306,11 @@
         if (queue.clipboard?.[index]) {
           const copied = await copyTextToClipboard(queue.contents?.[index] || '');
           if (!copied) {
-            if (btn && document.contains(btn)) {
+            if (btn && isNodeAttached(btn)) {
               setButtonStatus(btn, '⚠️ 剪贴板写入失败', {
                 resetTo: getExportButtonIdleLabel(),
                 onReset: () => {
-                  if (deleteBtn && document.contains(deleteBtn)) syncDeleteGuard(deleteBtn);
+                  if (deleteBtn && isNodeAttached(deleteBtn)) syncDeleteGuard(deleteBtn);
                 },
               });
             }
@@ -1251,22 +1326,22 @@
         } else {
           clearExportQueue(conversationKey);
         }
-        if (btn && document.contains(btn)) {
+        if (btn && isNodeAttached(btn)) {
           setButtonStatus(btn, `↩️ 续发 ${queue.nextIndex}/${queue.uris.length}`, {
             resetTo: getExportButtonIdleLabel(),
             onReset: () => {
-              if (deleteBtn && document.contains(deleteBtn)) syncDeleteGuard(deleteBtn);
+              if (deleteBtn && isNodeAttached(deleteBtn)) syncDeleteGuard(deleteBtn);
             },
           });
         }
       } catch (err) {
         console.error('[twitter-dm-to-obsidian] export queue step failed:', err);
-        if (btn && document.contains(btn)) {
+        if (btn && isNodeAttached(btn)) {
           btn.disabled = false;
           setButtonStatus(btn, '⚠️ 续发异常', {
             resetTo: getExportButtonIdleLabel(),
             onReset: () => {
-              if (deleteBtn && document.contains(deleteBtn)) syncDeleteGuard(deleteBtn);
+              if (deleteBtn && isNodeAttached(deleteBtn)) syncDeleteGuard(deleteBtn);
             },
           });
         }
@@ -1531,7 +1606,7 @@
     } catch (err) {
       // 兜底：抓取/展开/格式化阶段的未预期异常不能把按钮永久停在“抓取中”且禁用
       console.warn('[export] 导出失败:', err);
-      if (deleteBtn && document.contains(deleteBtn)) syncDeleteGuard(deleteBtn);
+      if (deleteBtn && isNodeAttached(deleteBtn)) syncDeleteGuard(deleteBtn);
       setButtonStatus(btn, '⚠️ 导出失败', { resetTo: getExportButtonIdleLabel() });
     }
   }
@@ -1560,7 +1635,7 @@
       .filter(m => !isMessageExported(m.messageKey));
     const skippedDeletedTweetKeys = [];
     if (!messages.length) {
-      if (deleteBtn && document.contains(deleteBtn)) syncDeleteGuard(deleteBtn);
+      if (deleteBtn && isNodeAttached(deleteBtn)) syncDeleteGuard(deleteBtn);
       setButtonStatus(btn, '⚪ 无新消息', { resetTo: getExportButtonIdleLabel() });
       return;
     }
@@ -1598,7 +1673,7 @@
 
     const { chunks, messageKeys, remaining, skippedOversizedKeys } = buildExportQueue(messages);
     if (!chunks.length) {
-      if (deleteBtn && document.contains(deleteBtn)) syncDeleteGuard(deleteBtn);
+      if (deleteBtn && isNodeAttached(deleteBtn)) syncDeleteGuard(deleteBtn);
       if (skippedDeletedTweetKeys.length > 0) {
         setButtonStatus(btn, `⏭️ 跳过失效 ${skippedDeletedTweetKeys.length}`, {
           resetTo: getExportButtonIdleLabel(),
@@ -1638,7 +1713,7 @@
     runExportQueue(conversationKey, queue, btn, deleteBtn);
 
     setTimeout(() => {
-      if (deleteBtn && document.contains(deleteBtn)) syncDeleteGuard(deleteBtn);
+      if (deleteBtn && isNodeAttached(deleteBtn)) syncDeleteGuard(deleteBtn);
       const summary = [`归档${totalCount}`];
       if (skippedDeletedTweetKeys.length > 0) summary.push(`失效${skippedDeletedTweetKeys.length}`);
       if (skippedOversizedKeys.length > 0) summary.push(`超长跳过${skippedOversizedKeys.length}`);
@@ -1647,7 +1722,7 @@
       setButtonStatus(btn, `✅ ${summary.join(' ')}`, {
         resetTo: getExportButtonIdleLabel(),
         onReset: () => {
-          if (deleteBtn && document.contains(deleteBtn)) syncDeleteGuard(deleteBtn);
+          if (deleteBtn && isNodeAttached(deleteBtn)) syncDeleteGuard(deleteBtn);
         },
       });
       updateExportedVisuals(true);
@@ -1664,7 +1739,10 @@
     liEl.scrollIntoView({ block: 'center', behavior: 'instant' });
     await sleep(500);
 
-    dispatchHoverEvents(msgEl);
+    // 新版 DOM：hover 监听在气泡 rail（[data-hover-rail]）上，消息根派发无效。
+    // 优先触发 rail，回退到消息根（旧 DOM）。
+    const rail = msgEl.querySelector('[data-hover-rail]');
+    dispatchHoverEvents(rail || msgEl);
     await sleep(700);
 
     // 优先用 message-overflow-button-{UUID}（新版 DOM 结构）
@@ -1692,10 +1770,15 @@
     }
 
     // 轮询等待 Radix Popover 内的删除按钮出现（最多 1.5s）
+    // popover 可能渲染在 shadowRoot（DM 微前端）或主文档：两处都查
     let deleteItem = null;
     for (let t = 0; t < 10 && !deleteItem; t++) {
       await sleep(150);
-      deleteItem = document.querySelector(
+      deleteItem = rootQuery(
+        '[data-testid="action-menu-item-delete-for-me"],' +
+        '[data-testid="action-menu-item-delete"],' +
+        '[data-testid="action-menu-item-delete-for-everyone"]'
+      ) || document.querySelector(
         '[data-testid="action-menu-item-delete-for-me"],' +
         '[data-testid="action-menu-item-delete"],' +
         '[data-testid="action-menu-item-delete-for-everyone"]'
@@ -1704,7 +1787,8 @@
 
     if (!deleteItem) {
       console.warn('[delete]', label, '→ 未找到删除按钮（Radix Popover 未出现或结构变化）');
-      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      (getDmRoot() === document ? document : getDmRoot())
+        .dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
       await sleep(300);
       return false;
     }
@@ -1716,7 +1800,9 @@
     let confirmBtn = null;
     for (let t = 0; t < 10 && !confirmBtn; t++) {
       await sleep(150);
-      confirmBtn = document.querySelector(
+      confirmBtn = rootQuery(
+        '[role="dialog"] button[type="submit"], [role="alertdialog"] button[type="submit"]'
+      ) || document.querySelector(
         '[role="dialog"] button[type="submit"], [role="alertdialog"] button[type="submit"]'
       );
     }
@@ -1769,7 +1855,7 @@
       for (const key of pending) {
         // 重新抓取，找到与 key 匹配的当前 DOM 节点
         const current = scrapeLoadedMessages().find(m => m.messageKey === key);
-        if (!current || !document.contains(current.liEl)) {
+        if (!current || !isNodeAttached(current.liEl)) {
           console.warn('[delete] 不在 DOM，跳过:', key?.slice(0, 60));
           continue;
         }
@@ -2016,7 +2102,7 @@
 
     resetRecoveryMenuItem(item);
     closeRecoveryMenu();
-    const recoveryBtn = document.getElementById('obsidian-recovery-btn');
+    const recoveryBtn = rootQuery('#obsidian-recovery-btn');
 
     if (action === 'resend') {
       const conversationKey = getCurrentConversationKey();
@@ -2052,7 +2138,7 @@
     }
     clearCurrentConversationExportedState();
     updateExportedVisuals();
-    const deleteBtn = document.getElementById('obsidian-delete-btn');
+    const deleteBtn = rootQuery('#obsidian-delete-btn');
     if (deleteBtn) syncDeleteGuard(deleteBtn);
     setButtonStatus(recoveryBtn, '✅', { resetTo: getRecoveryButtonIdleLabel() });
   }
@@ -2065,46 +2151,8 @@
     const fiberData = extractTweetFromFiber(article);
     if (fiberData) return fiberData;
 
-    // 回退：DOM 抓取（可能截断、无译文）
-    const timeEl = article.querySelector('time');
-    const url = timeEl?.closest('a')?.href || '';
-    const userNameEl = article.querySelector('[data-testid="User-Name"]');
-    const author = userNameEl?.querySelector('span')?.textContent?.trim() || '';
-    const time = timeEl?.textContent?.trim() || '';
-    let text = '';
-    const textEl = article.querySelector('[data-testid="tweetText"]');
-    if (textEl) text = textEl.textContent.trim();
-    const media = [];
-    for (const v of article.querySelectorAll('video[src]')) {
-      media.push({ type: 'video', src: v.src });
-    }
-    for (const img of article.querySelectorAll('[data-testid="tweetPhoto"] img')) {
-      if (img.src) media.push({ type: 'image', src: img.src });
-    }
-    const authorUrl = [...article.querySelectorAll('a[href]')].find(a =>
-      /^https?:\/\/(x\.com|twitter\.com)\/[^/?#]+\/?$/.test(a.href)
-    )?.href || '';
-    const tweetId = statusIdFromUrl(url);
-    // 只有拿到自身 tweetId 才能比较：否则首个 /status/ 链接就是自己，引用会指向自身
-    const relatedUrl = tweetId
-      ? [...article.querySelectorAll('a[href*="/status/"]')]
-        .map(a => a.href)
-        .find(href => {
-          const id = statusIdFromUrl(href);
-          return id && id !== tweetId && !/\/(?:photo|video)\/\d+/.test(href);
-        }) || ''
-      : '';
-    if (!url && !text) return null;
-    return {
-      url,
-      authorUrl,
-      author,
-      time,
-      text,
-      media,
-      extraLinks: [],
-      referencedTweet: relatedUrl ? { relation: 'unknown', url: relatedUrl, needsFetch: true } : null,
-    };
+    // 回退：新版书签页 DOM 抓取（无 [data-testid="tweet"]/tweetText/User-Name/time）
+    return parseBookmarkArticleDom(article);
   }
 
   // 书签条目的导出 key：url:<推文地址>，无地址时退化到正文。
@@ -2113,6 +2161,69 @@
   function buildBookmarkMessageKey(data) {
     if (!data) return '';
     return data.url ? `url:${data.url}` : `text:${data.text}`;
+  }
+
+  // 新版书签页 DOM（2026-12）：article 无 [data-testid="tweet"]，正文/作者/时间
+  // 改用 div[dir="auto"] 类名定位，无 <time> 元素、按钮无 data-testid。
+  // 仅作 fiber 提取失效时的回退；fiber 路径仍优先（完整正文/译文/展开 URL）。
+  function parseBookmarkArticleDom(article) {
+    // 时间/URL：header 里指向 /status/ 的链接（排除 analytics 页）
+    const statusLink = [...article.querySelectorAll('a[href*="/status/"]')]
+      .find(a => !a.getAttribute('href').includes('/analytics'));
+    const url = statusLink ? new URL(statusLink.getAttribute('href'), location.origin).href : '';
+    const time = statusLink ? statusLink.textContent.trim() : '';
+    if (!url) return null; // 无 status 链接即不是推文卡片
+
+    // 作者显示名：header 内第一个 font-semibold 的 dir=auto 文本
+    const authorEl = [...article.querySelectorAll('div[dir="auto"]')]
+      .find(el => el.className.includes('font-semibold'));
+    const author = authorEl ? authorEl.textContent.trim() : '';
+
+    // 推文正文：正文块 className 含 font-normal + whitespace；去掉末尾按钮（显示更多/Show more）
+    const textEl = [...article.querySelectorAll('div[dir="auto"]')]
+      .find(el => el.className.includes('font-normal') && el.className.includes('whitespace'));
+    const text = textEl ? textEl.textContent.replace(/\s*(?:显示更多|Show more)\s*$/, '').trim() : '';
+
+    // 作者主页 URL：header 中的用户链接（相对路径，不含 /status/）
+    const authorUrl = [...article.querySelectorAll('a[href]')]
+      .map(a => a.getAttribute('href'))
+      .find(h => h && h.startsWith('/') && !h.startsWith('/status/') && !h.includes('/analytics') && !h.includes('t.co'))
+    ;
+    // 媒体：正文媒体区的 img（pbs.twimg.com/media），跳过头像/emoji/链接预览卡图
+    const media = [];
+    for (const img of article.querySelectorAll('img[src]')) {
+      const src = img.src;
+      if (!src.includes('pbs.twimg.com/media/')) continue;
+      if (media.some(m => m.src === src)) continue;
+      media.push({ type: 'image', src });
+    }
+    // 新版视频 <video src> 是 blob（HLS 流不可导出），导出封面图 + 原推文链接兜底
+    for (const v of article.querySelectorAll('video[poster]')) {
+      const poster = v.getAttribute('poster');
+      if (poster && poster.includes('pbs.twimg.com') && !media.some(m => m.src === poster)) {
+        media.push({ type: 'image', src: poster, fallbackUrl: url });
+      }
+    }
+    const tweetId = statusIdFromUrl(url);
+    const relatedUrl = tweetId
+      ? [...article.querySelectorAll('a[href*="/status/"]')]
+        .map(a => a.getAttribute('href'))
+        .map(h => h ? new URL(h, location.origin).href : '')
+        .find(href => {
+          const id = statusIdFromUrl(href);
+          return id && id !== tweetId && !/\/(?:photo|video)\/\d+/.test(href);
+        }) || ''
+      : '';
+    return {
+      url,
+      authorUrl: authorUrl ? new URL(authorUrl, location.origin).href : '',
+      author,
+      time,
+      text,
+      media,
+      extraLinks: [],
+      referencedTweet: relatedUrl ? { relation: 'unknown', url: relatedUrl, needsFetch: true } : null,
+    };
   }
 
   function scrapeBookmarks() {
@@ -2158,7 +2269,7 @@
 
     try {
       for (const { articleEl, messageKey } of initial) {
-        if (!document.contains(articleEl)) continue;
+        if (!isNodeAttached(articleEl)) continue;
         deleteBtn.textContent = `⏳ ${success + fail + 1}/${total}`;
         const removeBtn = articleEl.querySelector(SEL.bookmarkRemoveBtn);
         if (removeBtn) {
@@ -2192,36 +2303,21 @@
 
   // ─── 已导出推文的视觉标记 ──────────────────────────────────────────────────
 
-  // 注入 CSS 样式（仅一次）
+  // 注入 CSS 样式（仅一次，DM shadowRoot 内与主文档各一份）
   function ensureExportedStyle() {
+    const root = getDmRoot();
+    if (root !== document) {
+      if (root.querySelector('#obsidian-exported-style')) return;
+      const style = document.createElement('style');
+      style.id = 'obsidian-exported-style';
+      style.textContent = EXPORTED_CSS;
+      root.appendChild(style);
+      return;
+    }
     if (document.getElementById('obsidian-exported-style')) return;
     const style = document.createElement('style');
     style.id = 'obsidian-exported-style';
-    style.textContent = `
-      .obsidian-exported {
-        opacity: 0.6;
-        border-left: 3px solid #1d9bf0;
-        box-shadow: inset 0 0 0 1px rgba(29, 155, 240, 0.15);
-        padding-left: 8px;
-        background: rgba(29, 155, 240, 0.03);
-        transition: all 0.4s ease;
-      }
-      .obsidian-export-flash {
-        animation: obsidian-flash 1.5s ease-out forwards !important;
-      }
-      @keyframes obsidian-flash {
-        0%   { background: rgba(29, 155, 240, 0.2); box-shadow: inset 0 0 0 2px rgba(29, 155, 240, 0.4); opacity: 1; }
-        100% { background: rgba(29, 155, 240, 0.03); box-shadow: inset 0 0 0 1px rgba(29, 155, 240, 0.15); opacity: 0.6; }
-      }
-      .obsidian-delete-fade {
-        animation: obsidian-delete 0.4s ease-in forwards;
-        pointer-events: none;
-      }
-      @keyframes obsidian-delete {
-        0%   { opacity: 1; max-height: 500px; }
-        100% { opacity: 0; max-height: 0; overflow: hidden; padding: 0; margin: 0; }
-      }
-    `;
+    style.textContent = EXPORTED_CSS;
     document.head.appendChild(style);
   }
 
@@ -2242,8 +2338,8 @@
         article.classList.add('obsidian-export-flash');
       }
     }
-    // DM 页
-    for (const msgEl of document.querySelectorAll(SEL.messageItem)) {
+    // DM 页（消息可能在 shadowRoot 内）
+    for (const msgEl of rootQueryAll(SEL.messageItem)) {
       const testid = msgEl.getAttribute('data-testid') || '';
       if (testid.startsWith('message-text-')) continue;
       if (testid.includes('-button-') || testid.includes('-reaction-')) continue;
@@ -2267,10 +2363,11 @@
     const isDM = /\/messages\/.+|\/i\/chat\/.+/.test(path);
     const isBookmarks = path.startsWith('/i/bookmarks') || path.startsWith('/i/history');
     if (!isDM && !isBookmarks) return;
+    ensureShadowObserved();
 
-    const existingExportBtn = document.getElementById('obsidian-export-btn');
-    const existingDeleteBtn = document.getElementById('obsidian-delete-btn');
-    const existingRecoveryBtn = document.getElementById('obsidian-recovery-btn');
+    const existingExportBtn = rootQuery('#obsidian-export-btn');
+    const existingDeleteBtn = rootQuery('#obsidian-delete-btn');
+    const existingRecoveryBtn = rootQuery('#obsidian-recovery-btn');
     if (existingExportBtn && existingDeleteBtn && existingRecoveryBtn) {
       if (isDM && existingDeleteBtn.dataset.confirmDelete === '1' && !hasExportedCurrentConversation()) {
         clearDeleteConfirmState(existingDeleteBtn);
@@ -2286,8 +2383,8 @@
     closeRecoveryMenu();
 
     if (isBookmarks) {
-      // 找 header 区域的 h2 标题作为注入锚点（/i/history 页面标题是"历史"，/i/bookmarks 是"书签"）
-      const headerTitle = [...document.querySelectorAll('h2')]
+      // 找 header 区域的标题作为注入锚点（新版 DOM 是 h1，旧版是 h2；页面标题"历史"/"书签"）
+      const headerTitle = [...document.querySelectorAll('h1, h2')]
         .find(el => el.textContent.trim() === '历史' || el.textContent.trim() === '书签');
       if (!headerTitle) {
         if (!injectRetryTimer && injectRetryCount < 10) {
@@ -2299,11 +2396,23 @@
       if (!container) return;
       injectRetryCount = 0;
 
+      // 新版 DOM：标题是 grid 布局里的独立 item，直接 appendChild 会跑到新列/新行。
+      // 用 wrapper 把标题和按钮包成一行 flex，保持"标题右侧放按钮"的布局。
+      let holder = container;
+      if (getComputedStyle(container).display === 'grid') {
+        holder = document.createElement('div');
+        holder.style.display = 'flex';
+        holder.style.alignItems = 'center';
+        holder.style.gap = '8px';
+        container.replaceChild(holder, headerTitle);
+        holder.appendChild(headerTitle);
+      }
+
       // 改为水平布局，让按钮出现在标题右侧
-      container.style.flexDirection = 'row';
-      container.style.alignItems = 'center';
-      container.style.gap = '8px';
-      container.style.justifyContent = 'flex-start';
+      holder.style.flexDirection = 'row';
+      holder.style.alignItems = 'center';
+      holder.style.gap = '8px';
+      holder.style.justifyContent = 'flex-start';
 
       const exportLabel = CONFIG.debug ? '📥 Obsidian [D]' : '📥 Obsidian';
       const exportBtn = makeBtn('obsidian-export-btn', exportLabel, '#555b6e', '#6b7280');
@@ -2325,17 +2434,17 @@
       recoveryBtn.addEventListener('mouseenter', () => showRecoveryTooltip(recoveryBtn));
       recoveryBtn.addEventListener('mouseleave', hideRecoveryTooltip);
 
-      // appendChild 让主按钮出现在 h2 右侧，恢复入口固定放到最右，降低误触概率
-      container.appendChild(exportBtn);
-      container.appendChild(deleteBtn);
-      container.appendChild(recoveryBtn);
+      // appendChild 让主按钮出现在标题右侧，恢复入口固定放到最右，降低误触概率
+      holder.appendChild(exportBtn);
+      holder.appendChild(deleteBtn);
+      holder.appendChild(recoveryBtn);
       updateExportedVisuals();
       resumePendingExportQueue(exportBtn, deleteBtn);
       return;
     }
 
     // DM 模式
-    const moreBtn = document.querySelector(SEL.moreBtn);
+    const moreBtn = rootQuery(SEL.moreBtn);
     if (!moreBtn) {
       if (!injectRetryTimer && injectRetryCount < 10) {
         injectRetryTimer = setTimeout(() => { injectRetryTimer = null; injectRetryCount++; tryInjectButtons(); }, 500);
@@ -2379,6 +2488,7 @@
   let debounceTimer = null;
   let injectRetryTimer = null;
   let injectRetryCount = 0;
+  let shadowObserved = false;
 
   const observer = new MutationObserver(() => {
     clearTimeout(debounceTimer);
@@ -2386,19 +2496,32 @@
   });
   observer.observe(document.body, { childList: true, subtree: true });
 
+  // DM 微前端的消息列表/按钮都在 shadowRoot 内，主文档 observer 看不到它的变化，
+  // 需额外观察 shadowRoot（若已挂载），否则按钮注入时机会漏。
+  function ensureShadowObserved() {
+    const root = getDmRoot();
+    if (root !== document && !shadowObserved) {
+      observer.observe(root, { childList: true, subtree: true });
+      shadowObserved = true;
+    }
+  }
+
+  function resetInjectionState() {
+    clearTimeout(injectRetryTimer);
+    injectRetryTimer = null;
+    injectRetryCount = 0;
+    dmShadowRootCache = null;
+    shadowObserved = false;
+    setTimeout(tryInjectButtons, 500);
+  }
+
   const origPushState = history.pushState.bind(history);
   history.pushState = function (...args) {
     origPushState(...args);
-    clearTimeout(injectRetryTimer);
-    injectRetryTimer = null;
-    injectRetryCount = 0;
-    setTimeout(tryInjectButtons, 500);
+    resetInjectionState();
   };
   window.addEventListener('popstate', () => {
-    clearTimeout(injectRetryTimer);
-    injectRetryTimer = null;
-    injectRetryCount = 0;
-    setTimeout(tryInjectButtons, 500);
+    resetInjectionState();
   });
 
   tryInjectButtons();
