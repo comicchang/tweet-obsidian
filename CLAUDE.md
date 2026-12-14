@@ -5,7 +5,7 @@
 单文件实现，无构建步骤，无依赖：
 
 ```
-twitter-dm-to-obsidian.user.js   ← 唯一运行时实现文件（Tampermonkey userscript）
+tweet-obsidian.user.js   ← 唯一运行时实现文件（Tampermonkey userscript）
 README.md                          ← 安装、配置、使用与排障说明
 CLAUDE.md                          ← 架构与选择器级实现笔记（维护者）
 AGENTS.md                          ← 编码、测试与提交约定

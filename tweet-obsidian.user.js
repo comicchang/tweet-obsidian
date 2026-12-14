@@ -1,12 +1,12 @@
 // ==UserScript==
 // @name         Twitter DM to Obsidian
 // @namespace    https://github.com/comicchang/tweet-obsidian
-// @version      3.14.0
+// @version      3.14.1
 // @description  将 Twitter/X DM 消息（转发推文）批量导入 Obsidian，支持删除已载入消息、书签/历史页推文导入与取消收藏
 // @author       comicchang
 // @homepageURL  https://github.com/comicchang/tweet-obsidian
-// @updateURL    https://raw.githubusercontent.com/comicchang/tweet-obsidian/main/twitter-dm-to-obsidian.user.js
-// @downloadURL  https://raw.githubusercontent.com/comicchang/tweet-obsidian/main/twitter-dm-to-obsidian.user.js
+// @updateURL    https://raw.githubusercontent.com/comicchang/tweet-obsidian/main/tweet-obsidian.user.js
+// @downloadURL  https://raw.githubusercontent.com/comicchang/tweet-obsidian/main/tweet-obsidian.user.js
 // @match        https://x.com/*
 // @match        https://twitter.com/*
 // @match        https://x.com/messages/*

@@ -4,7 +4,7 @@
 This repository is intentionally minimal and has no build pipeline. The tracked files are:
 
 - `.gitignore`: excludes local agent-tool state (`.serena/`, `.dotai/`, `.omo/`, `.codex/`, `.memsearch/`, `opencode.json`).
-- `twitter-dm-to-obsidian.user.js`: the only runtime source file (Tampermonkey userscript).
+- `tweet-obsidian.user.js`: the only runtime source file (Tampermonkey userscript).
 - `README.md`: installation, configuration, usage, and troubleshooting notes.
 - `CLAUDE.md`: architecture and selector-level implementation notes for maintainers.
 - `AGENTS.md`: this file — coding, testing, and commit conventions.
@@ -15,9 +15,9 @@ Keep new logic inside the userscript unless a split is clearly justified. Prefer
 ## Build, Test, and Development Commands
 There is no compile step. Use these commands for fast validation:
 
-- `node --check twitter-dm-to-obsidian.user.js`: syntax check only.
-- `rg "data-testid|grid-area|status/" twitter-dm-to-obsidian.user.js`: inspect selector usage quickly.
-- `git diff -- twitter-dm-to-obsidian.user.js`: review behavioral changes before commit.
+- `node --check tweet-obsidian.user.js`: syntax check only.
+- `rg "data-testid|grid-area|status/" tweet-obsidian.user.js`: inspect selector usage quickly.
+- `git diff -- tweet-obsidian.user.js`: review behavioral changes before commit.
 
 Runtime verification is done in browser:
 1. Load script in Tampermonkey.

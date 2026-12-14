@@ -30,7 +30,7 @@ Advanced URI 安装：Obsidian → 设置 → 社区插件 → 浏览 → 搜索
 
 1. 安装 Tampermonkey 浏览器扩展
 2. 点击 Tampermonkey 图标 → **新建脚本**
-3. 将 `twitter-dm-to-obsidian.user.js` 的全部内容粘贴进去，或直接访问 [Raw 链接](https://raw.githubusercontent.com/comicchang/twitter-dm-to-obsidian/main/twitter-dm-to-obsidian.user.js) 安装
+3. 将 `tweet-obsidian.user.js` 的全部内容粘贴进去，或直接访问 [Raw 链接](https://raw.githubusercontent.com/comicchang/tweet-obsidian/main/tweet-obsidian.user.js) 安装
 4. `Ctrl/Cmd + S` 保存，允许所有域名访问权限（用于展开 t.co 短链）
 
 ---
@@ -150,6 +150,7 @@ Logseq / Obsidian outliner 格式，无额外 header/footer：
 
 | 版本 | 变更 |
 |------|------|
+| 3.14.1 | 修复 v3.14.0 两个回归：① `getDmRoot()` 缓存校验误用 `isNodeAttached()` 导致无限递归（Maximum call stack 爆栈，DM 会话页按钮注入中断）；② `/i/history/likes`（喜欢列表页）被误判为书签页，注入"取消收藏"流程但该页按钮无"删除书签"→ 批量取消全失败。脚本文件更名 `tweet-obsidian.user.js`（仓库更名后安装 URL 一致；导出状态 localStorage 键保持旧名不受影响）。 |
 | 3.14.0 | **适配 2026-12 Twitter 页面结构重写**：书签/历史页 DOM 重写（推文卡改 `article[role="none"]`、标题 h2→h1、按钮无 data-testid 改按 `aria-label="删除书签"`、`<time>`/`User-Name`/`tweetText` 选择器失效）；DM 聊天 UI 改为 shadowRoot 微前端，新增 `getDmRoot()` 穿透层（DM 页查 shadowRoot、书签页查 document），按钮/样式/MutationObserver 全部挂到 shadow 内，删除流程 hover 改派发到 `[data-hover-rail]`。两者共有的退化：React fiber 数据移入 Relay 层（译文不可获取、长推文正文经 oEmbed 补全、视频 `<video src>` 变 blob 流）→ **视频导出改为封面图 + 原推文链接**；oEmbed/取消收藏/删除主流程不受影响。 |
 | 3.12.1 | **超长消息修复**：单条完整消息超过 Advanced URI `data` 硬上限时不再被标记为超长跳过，自动改走官方 `clipboard=true` 长内容通道，仍按完整消息边界导出并保持多段顺序。 |
 | 3.12.0 | **自动续发**：导出内容超过单次 URI 上限时按完整消息边界拆成多段队列，约 3 秒后自动发完剩余完整消息；队列持久化，页面中断后可继续。单条消息若本身超过 `URI_MAX`，跳过并提示，不阻塞后续消息。**写入顺序修正**：`prepend` 模式按旧段到新段派发，避免每批 3～4 条插到最前面导致整体倒序堆叠。**恢复重发**：恢复菜单的「重发上次导出」改为重发完整多段队列，并避免覆盖在途队列。 |
