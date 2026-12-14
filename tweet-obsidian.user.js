@@ -1774,19 +1774,26 @@
     }
 
     // 轮询等待 Radix Popover 内的删除按钮出现（最多 1.5s）
-    // popover 可能渲染在 shadowRoot（DM 微前端）或主文档：两处都查
+    // popover 可能渲染在 shadowRoot（DM 微前端）或主文档：两处都查。
+    // 新版菜单项无 data-testid，改用 role="menuitem" + 文本匹配（中/英）。
     let deleteItem = null;
+    const deleteItemSelectors = [
+      '[data-testid="action-menu-item-delete-for-me"],' +
+      '[data-testid="action-menu-item-delete"],' +
+      '[data-testid="action-menu-item-delete-for-everyone"]',
+    ];
     for (let t = 0; t < 10 && !deleteItem; t++) {
       await sleep(150);
-      deleteItem = rootQuery(
-        '[data-testid="action-menu-item-delete-for-me"],' +
-        '[data-testid="action-menu-item-delete"],' +
-        '[data-testid="action-menu-item-delete-for-everyone"]'
-      ) || document.querySelector(
-        '[data-testid="action-menu-item-delete-for-me"],' +
-        '[data-testid="action-menu-item-delete"],' +
-        '[data-testid="action-menu-item-delete-for-everyone"]'
-      );
+      for (const sel of deleteItemSelectors) {
+        deleteItem = rootQuery(sel) || document.querySelector(sel);
+        if (deleteItem) break;
+        // 新版菜单项无 data-testid：按文本匹配 menuitem（中文/英文），先精确再放宽
+        const menuRoot = getDmRoot() === document ? document : getDmRoot();
+        const candidates = [...menuRoot.querySelectorAll('[role="menuitem"]')];
+        deleteItem = candidates.find(el => /^(仅删除我的|删除|Delete for me|Delete)$/.test(el.textContent.trim()))
+          || candidates.find(el => /仅删除我的|Delete for me/.test(el.textContent));
+        if (deleteItem) break;
+      }
     }
 
     if (!deleteItem) {
@@ -1799,8 +1806,9 @@
 
     deleteItem.click();
 
-    // 轮询等待确认弹窗出现（最多 1.5s）
-    // 确认按钮是 type="submit"，取消按钮是 type="button"
+    // 轮询等待确认按钮出现（最多 1.5s）
+    // 旧版：独立 [role="dialog"] 弹窗，确认按钮 type="submit"；
+    // 新版：同一菜单容器切换为确认视图（「为以下对象删除这条私信…」+「仅自已」/「取消」按钮）
     let confirmBtn = null;
     for (let t = 0; t < 10 && !confirmBtn; t++) {
       await sleep(150);
@@ -1809,6 +1817,11 @@
       ) || document.querySelector(
         '[role="dialog"] button[type="submit"], [role="alertdialog"] button[type="submit"]'
       );
+      if (confirmBtn) break;
+      // 新版确认视图：菜单容器内的「仅自已/仅自己」按钮（X 的原文含 typo「自已」）
+      const menuRoot = getDmRoot() === document ? document : getDmRoot();
+      confirmBtn = [...menuRoot.querySelectorAll('[role="menu"] [role="menuitem"], [role="menu"] button')]
+        .find(el => /^仅自己|^仅自已|^Delete for me$/.test(el.textContent.trim()));
     }
     if (confirmBtn) {
       console.log('[delete]', label, '→ 点击确认弹窗:', confirmBtn.textContent.trim());
