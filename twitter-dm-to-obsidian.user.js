@@ -1,12 +1,12 @@
 // ==UserScript==
 // @name         Twitter DM to Obsidian
-// @namespace    https://github.com/comicchang/twitter-dm-to-obsidian
+// @namespace    https://github.com/comicchang/tweet-obsidian
 // @version      3.14.0
 // @description  将 Twitter/X DM 消息（转发推文）批量导入 Obsidian，支持删除已载入消息、书签/历史页推文导入与取消收藏
 // @author       comicchang
-// @homepageURL  https://github.com/comicchang/twitter-dm-to-obsidian
-// @updateURL    https://raw.githubusercontent.com/comicchang/twitter-dm-to-obsidian/main/twitter-dm-to-obsidian.user.js
-// @downloadURL  https://raw.githubusercontent.com/comicchang/twitter-dm-to-obsidian/main/twitter-dm-to-obsidian.user.js
+// @homepageURL  https://github.com/comicchang/tweet-obsidian
+// @updateURL    https://raw.githubusercontent.com/comicchang/tweet-obsidian/main/twitter-dm-to-obsidian.user.js
+// @downloadURL  https://raw.githubusercontent.com/comicchang/tweet-obsidian/main/twitter-dm-to-obsidian.user.js
 // @match        https://x.com/*
 // @match        https://twitter.com/*
 // @match        https://x.com/messages/*
@@ -89,7 +89,9 @@
   // getDmRoot() 返回真正装有 dm-container 的 shadowRoot，否则返回 document。
   let dmShadowRootCache = null;
   function getDmRoot() {
-    if (dmShadowRootCache && dmShadowRootCache.host && isNodeAttached(dmShadowRootCache.host)) {
+    // 注意：缓存校验须直接用 document.contains，不能调 isNodeAttached——
+    // isNodeAttached 内部会再调 getDmRoot，形成无限递归爆栈
+    if (dmShadowRootCache && dmShadowRootCache.host && document.contains(dmShadowRootCache.host)) {
       return dmShadowRootCache.root;
     }
     dmShadowRootCache = null;
@@ -1008,7 +1010,9 @@
     const m = window.location.pathname.match(/^\/(?:messages|i\/chat)\/[^/]+/);
     if (m) return m[0];
     if (window.location.pathname.startsWith('/i/bookmarks')) return '/i/bookmarks';
-    if (window.location.pathname.startsWith('/i/history')) return '/i/history';
+    // /i/history 是书签/历史页；/i/history/likes 是"喜欢"列表页，
+    // 按钮是"书签"（加入收藏）而非"删除书签"，取消收藏流程不可用，不能误判为书签会话
+    if (window.location.pathname === '/i/history' || window.location.pathname.startsWith('/i/history/') && !window.location.pathname.startsWith('/i/history/likes')) return '/i/history';
     return '';
   }
 
@@ -2361,7 +2365,7 @@
   function tryInjectButtons() {
     const path = window.location.pathname;
     const isDM = /\/messages\/.+|\/i\/chat\/.+/.test(path);
-    const isBookmarks = path.startsWith('/i/bookmarks') || path.startsWith('/i/history');
+    const isBookmarks = path.startsWith('/i/bookmarks') || path === '/i/history' || (path.startsWith('/i/history/') && !path.startsWith('/i/history/likes'));
     if (!isDM && !isBookmarks) return;
     ensureShadowObserved();
 
