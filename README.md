@@ -150,6 +150,7 @@ Logseq / Obsidian outliner 格式，无额外 header/footer：
 
 | 版本 | 变更 |
 |------|------|
+| 3.14.2 | 修复 2026-12 DM 菜单重写导致的**私信删除失效**：删除菜单项与确认视图均无 data-testid（`action-menu-item-delete-for-me` / `[role="dialog"] submit` 全查不到）；删除项改按 `role="menuitem"` 文本匹配（「仅删除我的」/「Delete for me」），确认按钮兼容新版「同一菜单容器切换确认视图」（「仅自己/仅自已」按钮，含 X 原文 typo）。实测完整链路：hover → overflow → 菜单 → 确认视图全部命中。 |
 | 3.14.1 | 修复 v3.14.0 两个回归：① `getDmRoot()` 缓存校验误用 `isNodeAttached()` 导致无限递归（Maximum call stack 爆栈，DM 会话页按钮注入中断）；② `/i/history/likes`（喜欢列表页）被误判为书签页，注入"取消收藏"流程但该页按钮无"删除书签"→ 批量取消全失败。脚本文件更名 `tweet-obsidian.user.js`（仓库更名后安装 URL 一致；导出状态 localStorage 键保持旧名不受影响）。 |
 | 3.14.0 | **适配 2026-12 Twitter 页面结构重写**：书签/历史页 DOM 重写（推文卡改 `article[role="none"]`、标题 h2→h1、按钮无 data-testid 改按 `aria-label="删除书签"`、`<time>`/`User-Name`/`tweetText` 选择器失效）；DM 聊天 UI 改为 shadowRoot 微前端，新增 `getDmRoot()` 穿透层（DM 页查 shadowRoot、书签页查 document），按钮/样式/MutationObserver 全部挂到 shadow 内，删除流程 hover 改派发到 `[data-hover-rail]`。两者共有的退化：React fiber 数据移入 Relay 层（译文不可获取、长推文正文经 oEmbed 补全、视频 `<video src>` 变 blob 流）→ **视频导出改为封面图 + 原推文链接**；oEmbed/取消收藏/删除主流程不受影响。 |
 | 3.12.1 | **超长消息修复**：单条完整消息超过 Advanced URI `data` 硬上限时不再被标记为超长跳过，自动改走官方 `clipboard=true` 长内容通道，仍按完整消息边界导出并保持多段顺序。 |
