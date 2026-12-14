@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" role="img" aria-label="tweet-obsidian hero banner">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b1120"/>
+      <stop offset="1" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="brand" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#38bdf8"/>
+      <stop offset="1" stop-color="#34d399"/>
+    </linearGradient>
+  </defs>
+  <rect width="1280" height="720" fill="url(#bg)"/>
+  <!-- faint grid -->
+  <g stroke="#1f2937" stroke-width="1" opacity="0.35">
+    <line x1="0" y1="180" x2="1280" y2="180"/>
+    <line x1="0" y1="360" x2="1280" y2="360"/>
+    <line x1="0" y1="540" x2="1280" y2="540"/>
+    <line x1="320" y1="0" x2="320" y2="720"/>
+    <line x1="640" y1="0" x2="640" y2="720"/>
+    <line x1="960" y1="0" x2="960" y2="720"/>
+  </g>
+  <!-- emblem: bookmark + arrow into a note -->
+  <g transform="translate(240 250)">
+    <rect x="0" y="0" width="150" height="200" rx="14" fill="url(#brand)" opacity="0.9"/>
+    <path d="M0 60 H150" stroke="#0b1120" stroke-width="3" opacity="0.25"/>
+    <path d="M30 110 h90 M30 140 h60" stroke="#0b1120" stroke-width="8" stroke-linecap="round" opacity="0.45"/>
+    <path d="M190 150 h170" stroke="#38bdf8" stroke-width="10" stroke-linecap="round" opacity="0.8"/>
+    <polygon points="330,110 380,135 330,160" fill="#34d399"/>
+  </g>
+  <text x="240" y="540" font-family="Arial, sans-serif" font-size="84" font-weight="700" fill="#ffffff">tweet-obsidian</text>
+  <text x="240" y="590" font-family="Arial, sans-serif" font-size="24" fill="#9ca3af">X bookmarks &amp; DMs as a read-later list → Obsidian daily note</text>
+  <text x="240" y="630" font-family="Arial, sans-serif" font-size="18" fill="#6b7280">Tampermonkey userscript · one-click export · batch delete · MIT License</text>
+</svg>

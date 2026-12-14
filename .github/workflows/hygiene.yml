@@ -1,0 +1,21 @@
+name: hygiene
+
+on:
+  # Release-only CI: tags v* or manual dispatch. No network/config needed.
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline-gates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: syntax check
+        run: node --check twitter-dm-to-obsidian.user.js
+      - name: hygiene gates (sanitization guardrail + binary allowlist + docs links)
+        run: bash scripts/check.sh

@@ -1,6 +1,68 @@
-.memsearch/
-.serena/
-.omo/
+# Local Secrets, Env, Configs, State & Runtime Locks
+/.envs/
+.env
+.env.local
+.env.*.local
+*.pid
+*.token
+*.incoming.[0-9]*
+
+# Language Virtualenv, Bytecode & Test/Lint Caches
+.venv/
+node_modules/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Native / Platform Build Outputs
+build/
+dist/
+*.o
+*.so
+*.dylib
+*.apk
+*.jar
+.gradle/
+local.properties
+
+# Large Binaries, Corpora & Datasets
+*.tar.gz
+*.bin
+*.db
+*.sqlite*
+*.parquet
+*.pt
+*.onnx
+*.jsonl
+
+# Narrow Runtime Logs & Private Snapshots
+/logs/
+*.log
+
+# Temp Files, Backups, OS & Editor Junk
+*.tmp
+*.bak
+*.orig
+*.swp
+*~
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Local Agent & Tooling Overlays
+/.drafts/
+.agents/
+.claude/
 .codex/
 .dotai/
+.omp/
+.omo/
+.serena/
+.memsearch/
+.opencode.json
 opencode.json
