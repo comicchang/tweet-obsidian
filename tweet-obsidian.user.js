@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Twitter DM to Obsidian
 // @namespace    https://github.com/comicchang/tweet-obsidian
-// @version      3.14.2
+// @version      3.14.3
 // @description  将 Twitter/X DM 消息（转发推文）批量导入 Obsidian，支持删除已载入消息、书签/历史页推文导入与取消收藏
 // @author       comicchang
 // @homepageURL  https://github.com/comicchang/tweet-obsidian
@@ -48,10 +48,11 @@
     tweetTime:    '[class*="text-gray-800"]',
     // hover 后出现的操作按钮区（初始为空的 div）
     actionsArea:  '[style*="grid-area: actions"]',
-    // 书签/历史页的推文卡片（新版 DOM：article 无 data-testid，role="none"）
-    bookmarkArticle:   'article[role="none"]',
-    // 书签页卡片上的取消收藏按钮（新版 DOM 按钮无 data-testid，用 aria-label 定位）
-    bookmarkRemoveBtn: 'button[aria-label="删除书签"]',
+    // 书签/历史页的推文卡片：X 在经典 DOM（article[data-testid="tweet"]，role="article"）
+    // 与 2026-12 新版 DOM（无 data-testid，role="none"）之间切换，两路并存
+    bookmarkArticle:   'article[data-testid="tweet"], article[role="none"], article[role="article"]',
+    // 书签页卡片上的取消收藏按钮（经典版 data-testid / 新版无 testid 用 aria-label）
+    bookmarkRemoveBtn: '[data-testid="removeBookmark"], button[aria-label="删除书签"], button[aria-label="Remove bookmark"], button[aria-label="Remove Bookmark"]',
   };
 
   // 已导出视觉标记的 CSS（注入主文档或 DM shadowRoot）
@@ -2180,45 +2181,62 @@
     return data.url ? `url:${data.url}` : `text:${data.text}`;
   }
 
-  // 新版书签页 DOM（2026-12）：article 无 [data-testid="tweet"]，正文/作者/时间
-  // 改用 div[dir="auto"] 类名定位，无 <time> 元素、按钮无 data-testid。
+  // 书签页 DOM 回退解析：X 在经典 DOM 与 2026-12 新版 DOM 间切换，两路并存。
+  // 经典版：[data-testid="tweet"]、User-Name/tweetText/<time>/removeBookmark；
+  // 新版：article[role="none"]、div[dir="auto"] font-* 类名、无 <time>、按钮 aria-label。
   // 仅作 fiber 提取失效时的回退；fiber 路径仍优先（完整正文/译文/展开 URL）。
   function parseBookmarkArticleDom(article) {
-    // 时间/URL：header 里指向 /status/ 的链接（排除 analytics 页）
+    // 时间/URL：header 里指向 /status/ 的链接（排除 analytics 页）；经典版兜底 <time> 最近的 a
     const statusLink = [...article.querySelectorAll('a[href*="/status/"]')]
       .find(a => !a.getAttribute('href').includes('/analytics'));
-    const url = statusLink ? new URL(statusLink.getAttribute('href'), location.origin).href : '';
-    const time = statusLink ? statusLink.textContent.trim() : '';
+    const timeEl = article.querySelector('time');
+    const url = statusLink
+      ? new URL(statusLink.getAttribute('href'), location.origin).href
+      : (timeEl?.closest('a')?.href || '');
+    const time = (statusLink ? statusLink.textContent.trim() : '') || (timeEl ? timeEl.textContent.trim() : '');
     if (!url) return null; // 无 status 链接即不是推文卡片
 
-    // 作者显示名：header 内第一个 font-semibold 的 dir=auto 文本
-    const authorEl = [...article.querySelectorAll('div[dir="auto"]')]
-      .find(el => el.className.includes('font-semibold'));
-    const author = authorEl ? authorEl.textContent.trim() : '';
+    // 作者显示名：经典版 [data-testid="User-Name"] 首个 span；新版 header font-semibold
+    const userNameEl = article.querySelector('[data-testid="User-Name"]');
+    let author = userNameEl?.querySelector('span')?.textContent?.trim() || '';
+    if (!author) {
+      const authorEl = [...article.querySelectorAll('div[dir="auto"]')]
+        .find(el => el.className.includes('font-semibold'));
+      author = authorEl ? authorEl.textContent.trim() : '';
+    }
 
-    // 推文正文：正文块 className 含 font-normal + whitespace；去掉末尾按钮（显示更多/Show more）
-    const textEl = [...article.querySelectorAll('div[dir="auto"]')]
+    // 推文正文：经典版 [data-testid="tweetText"]；新版正文块 font-normal + whitespace。
+    // 去掉末尾按钮（显示更多/Show more）；截断正文由 oEmbed 补全。
+    const classicTextEl = article.querySelector('[data-testid="tweetText"]');
+    const textEl = classicTextEl || [...article.querySelectorAll('div[dir="auto"]')]
       .find(el => el.className.includes('font-normal') && el.className.includes('whitespace'));
     const text = textEl ? textEl.textContent.replace(/\s*(?:显示更多|Show more)\s*$/, '').trim() : '';
 
-    // 作者主页 URL：header 中的用户链接（相对路径，不含 /status/）
-    const authorUrl = [...article.querySelectorAll('a[href]')]
+    // 作者主页 URL：经典版绝对 profile 链接；新版相对路径（不含 /status/）
+    const authorUrl = [...article.querySelectorAll('a[href]')].find(a =>
+      /^https?:\/\/(x\.com|twitter\.com)\/[^/?#]+\/?$/.test(a.href)
+    )?.href || [...article.querySelectorAll('a[href]')]
       .map(a => a.getAttribute('href'))
-      .find(h => h && h.startsWith('/') && !h.startsWith('/status/') && !h.includes('/analytics') && !h.includes('t.co'))
-    ;
-    // 媒体：正文媒体区的 img（pbs.twimg.com/media），跳过头像/emoji/链接预览卡图
+      .find(h => h && h.startsWith('/') && !h.startsWith('/status/') && !h.includes('/analytics') && !h.includes('t.co')) || '';
+    // 媒体：经典版视频 https src + tweetPhoto 图；新版 pbs.twimg.com/media 图。
+    // 跳过头像/emoji/链接预览卡图；按 src 去重。
     const media = [];
-    for (const img of article.querySelectorAll('img[src]')) {
+    const pushMedia = item => { if (!media.some(m => m.src === item.src)) media.push(item); };
+    for (const v of article.querySelectorAll('video[src]')) {
+      if (/^https?:/.test(v.src)) pushMedia({ type: 'video', src: v.src });
+    }
+    for (const img of article.querySelectorAll('[data-testid="tweetPhoto"] img, img[src]')) {
       const src = img.src;
-      if (!src.includes('pbs.twimg.com/media/')) continue;
-      if (media.some(m => m.src === src)) continue;
-      media.push({ type: 'image', src });
+      if (!src) continue;
+      const isClassicPhoto = !!img.closest('[data-testid="tweetPhoto"]');
+      if (!isClassicPhoto && !src.includes('pbs.twimg.com/media/')) continue;
+      pushMedia({ type: 'image', src });
     }
     // 新版视频 <video src> 是 blob（HLS 流不可导出），导出封面图 + 原推文链接兜底
     for (const v of article.querySelectorAll('video[poster]')) {
       const poster = v.getAttribute('poster');
-      if (poster && poster.includes('pbs.twimg.com') && !media.some(m => m.src === poster)) {
-        media.push({ type: 'image', src: poster, fallbackUrl: url });
+      if (poster && poster.includes('pbs.twimg.com')) {
+        pushMedia({ type: 'image', src: poster, fallbackUrl: url });
       }
     }
     const tweetId = statusIdFromUrl(url);
@@ -2233,7 +2251,7 @@
       : '';
     return {
       url,
-      authorUrl: authorUrl ? new URL(authorUrl, location.origin).href : '',
+      authorUrl: authorUrl.startsWith('http') ? authorUrl : (authorUrl ? new URL(authorUrl, location.origin).href : ''),
       author,
       time,
       text,
@@ -2243,9 +2261,15 @@
     };
   }
 
+  // 书签卡列表：排除嵌套在另一卡内的引用文章（引用卡不应单列导出）
+  function queryBookmarkArticles() {
+    return [...document.querySelectorAll(SEL.bookmarkArticle)]
+      .filter(a => !a.parentElement?.closest('article'));
+  }
+
   function scrapeBookmarks() {
     const result = [];
-    for (const article of document.querySelectorAll(SEL.bookmarkArticle)) {
+    for (const article of queryBookmarkArticles()) {
       const data = parseBookmarkArticle(article);
       if (!data) continue;
       const messageKey = buildBookmarkMessageKey(data);
@@ -2345,7 +2369,7 @@
     // 书签/历史页
     // 无已导出记录时跳过逐条 fiber 解析（DOM 观察回调里调用频繁），只需清掉旧标记
     const anyExported = hasExportedCurrentConversation();
-    for (const article of document.querySelectorAll(SEL.bookmarkArticle)) {
+    for (const article of queryBookmarkArticles()) {
       const key = anyExported ? buildBookmarkMessageKey(parseBookmarkArticle(article)) : '';
       const exported = !!key && isMessageExported(key);
       article.classList.toggle('obsidian-exported', exported);
